@@ -1,0 +1,7 @@
+/bin/
+bench/bin/
+bench/results/
+bench/__pycache__/
+*.exe
+*.test
+.DS_Store
