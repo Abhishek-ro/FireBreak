@@ -35,10 +35,35 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 type options struct {
-	coalesce bool
-	timeout  time.Duration
-	maxWait  time.Duration
-	poolSize int
+	coalesce     bool
+	timeout      time.Duration
+	maxWait      time.Duration
+	poolSize     int
+	capacity     int
+	tinylfu      bool
+	hotkeyDetect bool
+	hotkeyLines  int
+	earlyRefresh bool
+}
+
+type fakeHotKeys struct {
+	mu sync.Mutex
+	m  map[string]bool
+}
+
+func (f *fakeHotKeys) Contains(key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.m[key]
+}
+
+func (f *fakeHotKeys) set(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.m == nil {
+		f.m = make(map[string]bool)
+	}
+	f.m[key] = true
 }
 
 type rig struct {
@@ -46,6 +71,7 @@ type rig struct {
 	s     *Shard
 	st    *stats.Stats
 	clock *fakeClock
+	hot   *fakeHotKeys
 }
 
 func newRig(t *testing.T, o options) *rig {
@@ -59,6 +85,12 @@ func newRig(t *testing.T, o options) *rig {
 	if o.poolSize == 0 {
 		o.poolSize = 8
 	}
+	if o.capacity == 0 {
+		o.capacity = 100
+	}
+	if o.hotkeyLines == 0 {
+		o.hotkeyLines = 250
+	}
 	b := testutil.StartBackend(t)
 	p, err := pool.New(pool.Config{Addr: b.Addr, Size: o.poolSize, MaxWait: o.maxWait, Timeout: o.timeout, MaxReply: 1 << 20})
 	if err != nil {
@@ -69,20 +101,25 @@ func newRig(t *testing.T, o options) *rig {
 		t.Fatal(err)
 	}
 	clock := &fakeClock{t: time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)}
+	hot := &fakeHotKeys{}
 	s, err := New(Config{
-		Capacity:    100,
-		TTL:         testTTL,
-		Window:      o.timeout + o.timeout/2,
-		MarksCap:    16,
-		Coalesce:    o.coalesce,
-		Attempts:    testAttempts,
-		WaiterBound: time.Duration(testAttempts) * (o.maxWait + 2*o.timeout),
-		Now:         clock.Now,
-	}, p, st)
+		Capacity:     o.capacity,
+		TTL:          testTTL,
+		Window:       o.timeout + o.timeout/2,
+		MarksCap:     16,
+		Coalesce:     o.coalesce,
+		Attempts:     testAttempts,
+		WaiterBound:  time.Duration(testAttempts) * (o.maxWait + 2*o.timeout),
+		TinyLFU:      o.tinylfu,
+		HotkeyDetect: o.hotkeyDetect,
+		HotkeyLines:  o.hotkeyLines,
+		EarlyRefresh: o.earlyRefresh,
+		Now:          clock.Now,
+	}, p, st, hot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &rig{b: b, s: s, st: st, clock: clock}
+	return &rig{b: b, s: s, st: st, clock: clock, hot: hot}
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -146,14 +183,14 @@ func TestNewRejectsBadConfig(t *testing.T) {
 	} {
 		c := good
 		mutate(&c)
-		if _, err := New(c, p, st); err == nil {
+		if _, err := New(c, p, st, nil); err == nil {
 			t.Errorf("%s: expected an error", name)
 		}
 	}
-	if _, err := New(good, nil, st); err == nil {
+	if _, err := New(good, nil, st, nil); err == nil {
 		t.Error("nil pool: expected an error")
 	}
-	if _, err := New(good, p, nil); err == nil {
+	if _, err := New(good, p, nil, nil); err == nil {
 		t.Error("nil stats: expected an error")
 	}
 }
@@ -632,5 +669,230 @@ func TestNotesAreRemovedAfterEveryFetch(t *testing.T) {
 	defer r.s.mu.Unlock()
 	if len(r.s.notes) != 0 {
 		t.Fatalf("%d keys still have notes", len(r.s.notes))
+	}
+}
+
+func TestInsertAdmitsWhenCacheHasRoom(t *testing.T) {
+	r := newRig(t, options{tinylfu: true, capacity: 2})
+	r.b.Put("a", "va")
+	if _, _, err := r.s.Get("a"); err != nil {
+		t.Fatal(err)
+	}
+	if !r.s.cache.Contains("a") {
+		t.Fatal("expected a to be cached, cache had room")
+	}
+}
+
+func TestInsertRejectsColderCandidate(t *testing.T) {
+	r := newRig(t, options{tinylfu: true, capacity: 1})
+	r.b.Put("hot", "vhot")
+	if _, _, err := r.s.Get("hot"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		if _, _, err := r.s.Get("hot"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.b.Put("cold", "vcold")
+	if _, _, err := r.s.Get("cold"); err != nil {
+		t.Fatal(err)
+	}
+	if r.s.cache.Contains("cold") {
+		t.Fatal("cold candidate should have been rejected against a much hotter victim")
+	}
+	if !r.s.cache.Contains("hot") {
+		t.Fatal("hot victim should still be cached")
+	}
+}
+
+func TestInsertAdmitsHotterCandidate(t *testing.T) {
+	r := newRig(t, options{tinylfu: true, capacity: 1})
+	r.b.Put("cold", "vcold")
+	if _, _, err := r.s.Get("cold"); err != nil {
+		t.Fatal(err)
+	}
+	r.b.Put("hot", "vhot")
+	for i := 0; i < 20; i++ {
+		if _, _, err := r.s.Get("hot"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !r.s.cache.Contains("hot") {
+		t.Fatal("hot candidate should eventually win against a cold victim")
+	}
+}
+
+func TestInsertBypassesCompareForExpiredVictim(t *testing.T) {
+	r := newRig(t, options{tinylfu: true, capacity: 1})
+	r.b.Put("old", "vold")
+	if _, _, err := r.s.Get("old"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		if _, _, err := r.s.Get("old"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.clock.Advance(testTTL + time.Second)
+	r.b.Put("new", "vnew")
+	if _, _, err := r.s.Get("new"); err != nil {
+		t.Fatal(err)
+	}
+	if !r.s.cache.Contains("new") {
+		t.Fatal("new should replace an already-expired victim regardless of frequency")
+	}
+}
+
+func TestHotkeyDetectOffByDefaultDoesNotCount(t *testing.T) {
+	r := newRig(t, options{})
+	r.b.Put("a", "va")
+	for i := 0; i < 5; i++ {
+		if _, _, err := r.s.Get("a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := r.s.WindowRequests(); got != 0 {
+		t.Fatalf("WindowRequests() = %d, want 0 when hotkey detection is off", got)
+	}
+}
+
+func TestHotkeyDetectCountsGetAndWrite(t *testing.T) {
+	r := newRig(t, options{hotkeyDetect: true})
+	r.b.Put("a", "va")
+	if _, _, err := r.s.Get("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.s.Set("a", "vb"); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.s.WindowRequests(); got != 2 {
+		t.Fatalf("WindowRequests() = %d, want 2", got)
+	}
+}
+
+func TestHotkeyHalveHalvesWindowRequestsAndNotebook(t *testing.T) {
+	r := newRig(t, options{hotkeyDetect: true})
+	r.b.Put("a", "va")
+	for i := 0; i < 10; i++ {
+		if _, _, err := r.s.Get("a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := r.s.WindowRequests()
+	r.s.Halve()
+	after := r.s.WindowRequests()
+	if after != before/2 {
+		t.Fatalf("WindowRequests() after Halve = %d, want %d", after, before/2)
+	}
+}
+
+func TestEarlyRefreshFiresInBackgroundAndUpdatesValueWithoutBlocking(t *testing.T) {
+	r := newRig(t, options{hotkeyDetect: true, earlyRefresh: true})
+	r.b.Put("k", "v1")
+	if got := mustGet(t, r.s, "k"); got != "v1" {
+		t.Fatalf("Get(k) = %q, want v1", got)
+	}
+	r.hot.set("k")
+	r.clock.Advance(9 * time.Second)
+	r.b.Put("k", "v2")
+
+	got, found, err := r.s.Get("k")
+	if err != nil || !found || got != "v1" {
+		t.Fatalf("Get(k) = %q, %v, %v, want (v1, true, nil): early refresh must still return the cached value", got, found, err)
+	}
+	waitFor(t, "the background refresh to call the backend", func() bool {
+		return r.b.Calls("GET") == 2
+	})
+	waitFor(t, "the refreshed value to land in the cache", func() bool {
+		v, found, err := r.s.Get("k")
+		return err == nil && found && v == "v2"
+	})
+}
+
+func TestEarlyRefreshSkipsKeyThatIsNotHot(t *testing.T) {
+	r := newRig(t, options{hotkeyDetect: true, earlyRefresh: true})
+	r.b.Put("k", "v1")
+	mustGet(t, r.s, "k")
+	r.clock.Advance(9 * time.Second)
+	r.b.Put("k", "v2")
+
+	if got := mustGet(t, r.s, "k"); got != "v1" {
+		t.Fatalf("Get(k) = %q, want v1: a non-hot key must not be refreshed", got)
+	}
+	if calls := r.b.Calls("GET"); calls != 1 {
+		t.Fatalf("backend GETs = %d, want 1", calls)
+	}
+}
+
+func TestEarlyRefreshSkipsKeyFarFromExpiry(t *testing.T) {
+	r := newRig(t, options{hotkeyDetect: true, earlyRefresh: true})
+	r.b.Put("k", "v1")
+	mustGet(t, r.s, "k")
+	r.hot.set("k")
+	r.clock.Advance(1 * time.Second)
+	r.b.Put("k", "v2")
+
+	if got := mustGet(t, r.s, "k"); got != "v1" {
+		t.Fatalf("Get(k) = %q, want v1: a key with most of its TTL left must not be refreshed", got)
+	}
+	if calls := r.b.Calls("GET"); calls != 1 {
+		t.Fatalf("backend GETs = %d, want 1", calls)
+	}
+}
+
+func TestEarlyRefreshOffNeverTriggers(t *testing.T) {
+	r := newRig(t, options{hotkeyDetect: true, earlyRefresh: false})
+	r.b.Put("k", "v1")
+	mustGet(t, r.s, "k")
+	r.hot.set("k")
+	r.clock.Advance(9 * time.Second)
+	r.b.Put("k", "v2")
+
+	if got := mustGet(t, r.s, "k"); got != "v1" {
+		t.Fatalf("Get(k) = %q, want v1: early refresh is off", got)
+	}
+	if calls := r.b.Calls("GET"); calls != 1 {
+		t.Fatalf("backend GETs = %d, want 1", calls)
+	}
+}
+
+func TestEarlyRefreshDoesNotDuplicateWhileOneIsInFlight(t *testing.T) {
+	r := newRig(t, options{hotkeyDetect: true, earlyRefresh: true})
+	r.b.Put("k", "v1")
+	mustGet(t, r.s, "k")
+	r.hot.set("k")
+	r.clock.Advance(9 * time.Second)
+	r.b.Put("k", "v2")
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var first atomic.Bool
+	r.b.SetHook(func(cmd string, args []string) bool {
+		if cmd == "GET" && first.CompareAndSwap(false, true) {
+			entered <- struct{}{}
+			<-release
+		}
+		return false
+	})
+
+	got, found, err := r.s.Get("k")
+	if err != nil || !found || got != "v1" {
+		t.Fatalf("Get(k) = %q, %v, %v, want (v1, true, nil)", got, found, err)
+	}
+	<-entered
+
+	got, found, err = r.s.Get("k")
+	if err != nil || !found || got != "v1" {
+		t.Fatalf("second Get(k) = %q, %v, %v, want (v1, true, nil): must not block on the in-flight refresh", got, found, err)
+	}
+	close(release)
+
+	waitFor(t, "the refreshed value to land in the cache", func() bool {
+		v, found, err := r.s.Get("k")
+		return err == nil && found && v == "v2"
+	})
+	if calls := r.b.Calls("GET"); calls != 2 {
+		t.Fatalf("backend GETs = %d, want 2: the second Get must not have fired its own refresh", calls)
 	}
 }

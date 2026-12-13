@@ -42,6 +42,13 @@ func (l *list) moveToFront(n *node) {
 	l.pushFront(n)
 }
 
+func (l *list) back() *node {
+	if l.tail.prev == l.head {
+		return nil
+	}
+	return l.tail.prev
+}
+
 func (l *list) removeBack() *node {
 	if l.tail.prev == l.head {
 		return nil

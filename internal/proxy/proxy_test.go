@@ -109,6 +109,10 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		"pool size":                func(c *Config) { c.PoolSize = 0 },
 		"pool max wait":            func(c *Config) { c.PoolMaxWait = 0 },
 		"backend timeout":          func(c *Config) { c.BackendTimeout = 0 },
+		"hotkey tick":              func(c *Config) { c.HotkeyDetect = true; c.HotkeyTick = 0 },
+		"hotkey window":            func(c *Config) { c.HotkeyDetect = true; c.HotkeyWindow = 0 },
+		"hotkey share zero":        func(c *Config) { c.HotkeyDetect = true; c.HotkeyShare = 0 },
+		"hotkey share above one":   func(c *Config) { c.HotkeyDetect = true; c.HotkeyShare = 5 },
 	} {
 		c := good
 		mutate(&c)
@@ -424,5 +428,97 @@ func TestCoalesceFlag(t *testing.T) {
 				t.Fatalf("coalesced waiters = %d", got)
 			}
 		})
+	}
+}
+
+func TestHotKeyTickFindsAndMergesHotKeyAcrossShards(t *testing.T) {
+	e := start(t, func(c *Config) {
+		c.HotkeyDetect = true
+		c.HotkeyLines = 10
+		c.HotkeyShare = 0.3
+		c.HotkeyTick = time.Hour
+		c.HotkeyWindow = 10 * time.Hour
+	})
+	c := e.dial(t)
+	for i := 0; i < 20; i++ {
+		c.do(t, "GET", "hot")
+	}
+	c.do(t, "GET", "cold")
+	e.p.hotKeyTick()
+
+	rec := httptest.NewRecorder()
+	e.p.StatsHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/stats", nil))
+	var body struct {
+		HotKeys []string `json:"hot_keys"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, k := range body.HotKeys {
+		if k == "hot" {
+			found = true
+		}
+		if k == "cold" {
+			t.Fatalf("cold should not be hot: %v", body.HotKeys)
+		}
+	}
+	if !found {
+		t.Fatalf("hot_keys = %v, want to contain \"hot\"", body.HotKeys)
+	}
+}
+
+func TestHotKeyTickForgetsStaleHotKeyAsOthersKeepTraffic(t *testing.T) {
+	e := start(t, func(c *Config) {
+		c.HotkeyDetect = true
+		c.HotkeyLines = 10
+		c.HotkeyShare = 0.3
+		c.HotkeyTick = time.Hour
+		c.HotkeyWindow = 2 * time.Hour
+	})
+	c := e.dial(t)
+	for i := 0; i < 20; i++ {
+		c.do(t, "GET", "hot")
+	}
+	e.p.hotKeyTick()
+	if !containsHotKey(e, "hot") {
+		t.Fatal("hot should be flagged hot right after the burst")
+	}
+	for i := 0; i < 60; i++ {
+		c.do(t, "GET", "steady")
+		if i%2 == 1 {
+			e.p.hotKeyTick()
+		}
+	}
+	if containsHotKey(e, "hot") {
+		t.Fatal("hot should have faded out after sustained unrelated traffic and repeated halving")
+	}
+}
+
+func containsHotKey(e *env, key string) bool {
+	rec := httptest.NewRecorder()
+	e.p.StatsHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/stats", nil))
+	var body struct {
+		HotKeys []string `json:"hot_keys"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		return false
+	}
+	for _, k := range body.HotKeys {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func TestHotKeyDetectOffKeepsHotKeysEmptyUnderTraffic(t *testing.T) {
+	e := start(t, nil)
+	c := e.dial(t)
+	for i := 0; i < 50; i++ {
+		c.do(t, "GET", "hot")
+	}
+	if containsHotKey(e, "hot") {
+		t.Fatal("hot_keys should stay empty when --hotkey-detect is off")
 	}
 }

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"firebreak/internal/proxy"
 )
@@ -21,10 +24,11 @@ func main() {
 	flag.IntVar(&cfg.MaxRequestSize, "max-request-size", cfg.MaxRequestSize, "max bytes of one request")
 	flag.DurationVar(&cfg.PoolMaxWait, "pool-max-wait", cfg.PoolMaxWait, "max wait for a free backend connection")
 	flag.BoolVar(&cfg.Coalesce, "coalesce", false, "one backend call per key, other misses wait for it")
-	flag.Bool("tinylfu", false, "not built yet, accepted and ignored")
-	flag.Bool("hotkey-detect", false, "not built yet, accepted and ignored")
-	flag.Bool("early-refresh", false, "not built yet, accepted and ignored")
-	flag.Bool("replicate-hot", false, "not built yet, accepted and ignored")
+	flag.BoolVar(&cfg.TinyLFU, "tinylfu", false, "TinyLFU admission and eviction instead of plain LRU")
+	flag.BoolVar(&cfg.HotkeyDetect, "hotkey-detect", false, "Space-Saving heavy hitters")
+	flag.Float64Var(&cfg.HotkeyShare, "hotkey-share", cfg.HotkeyShare, "share of recent requests that makes a key hot, above 0 and at most 1")
+	flag.BoolVar(&cfg.EarlyRefresh, "early-refresh", false, "refresh hot keys before they expire")
+	flag.BoolVar(&cfg.ReplicateHot, "replicate-hot", false, "replicate hot keys across shards")
 	flag.Parse()
 
 	p, err := proxy.New(cfg)
@@ -39,10 +43,28 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
+	stop := make(chan struct{})
+	go p.RunHotKeys(stop)
+
+	adminSrv := &http.Server{Handler: p.StatsHandler()}
 	go func() {
-		fatal(http.Serve(adminLn, p.StatsHandler()))
+		if err := adminSrv.Serve(adminLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fatal(err)
+		}
 	}()
-	fatal(p.Serve(clients))
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sig
+		close(stop)
+		adminSrv.Close()
+		clients.Close()
+	}()
+
+	if err := p.Serve(clients); err != nil && !errors.Is(err, net.ErrClosed) {
+		fatal(err)
+	}
 }
 
 func fatal(err error) {

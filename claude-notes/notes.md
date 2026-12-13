@@ -759,13 +759,111 @@ A problem discussed is not a decision. Decisions live only in decisions/decision
 - 2026-12-03 (later): he asked whether the runner checks when it comes back with its value, how the runner tells the grid about the 300 sleeping requests (it does not: each request adds 1 when it arrives), and whether the grid then knows the key has 300; answered yes. He said log it. Row added (decision log now 72 rows).
 
 ### TinyLFU: a tie and an expired victim
-- Status: Open
+- Status: Resolved
 - Started: 2026-12-03
-- In decision log: no rows yet
+- In decision log: not yet, Abhi to log
 - Question asked: 2026-12-03: The runner comes back with a key whose count is 1, and the victim, the LRU tail, also has a count of 1. What does the guard do? And what does it do if the victim has already expired (its TTL ran out) but nobody asked for it, so it is still sitting at the tail? (Continues row 67 on the candidate against victim rule and the tie default, row 72 on the runner checking when it returns, row 6 on lazy removal of expired entries.)
-- My reasoning and proposals: none yet
-- Flaws raised: none yet
-- Answered: not yet
-- Unresolved: what a tie does (default: the victim stays), what an expired victim does (it is already worthless, so the candidate gets in without the compare), whether the guard looks at the expiry first, what a tie rule costs in the bench (many one-time keys at count 1 against victims at count 1).
-- Stopped at: 2026-12-03: briefing given and the First question asked. One-try rule applies.
+- My reasoning and proposals: none needed, right on try 1
+- Flaws raised: none
+- Answered: 2026-12-11, try 1: a tie (count 1 vs count 1) goes to the victim, the new key is rejected; an already-expired victim skips the compare entirely, the new key gets in regardless of its own count since the old one is already dead weight
+- Unresolved: what a tie rule costs in the bench (many one-time keys at count 1 against victims at count 1) if it shows up as a real pattern, not checked yet
+- Stopped at: resolved
 - Known gaps: nothing recorded from any other chat
+
+### Code trace: TinyLFU, hot-key detection and early refresh, as actually written
+- Status: Resolved
+- Started: 2026-12-04
+- In decision log: no rows yet (not a new design decision, this is checking the code against rows 40 to 72)
+- Question asked: notebook.go's Hit() calls heap.Fix(&n.lines, line.index) when a key that already has a line gets another hit. In your own words, what does heap.Fix do there, and what would go wrong if that call were missing?
+- My reasoning and proposals: 2026-12-05, try 1: said heap.Fix should run every interval, example given 1 second, so the min count line stays on top.
+- Flaws raised: Try 1: (1) Right in spirit: something has to keep the lowest count on top. (2) Wrong on when: heap.Fix is not on a timer, it runs synchronously inside Hit(), the same call as count++, on every single hit, not once a second. (3) Mixed it up with a different part of the design, the 1 second tick that rebuilds the hot list (row 48); that tick never touches this heap.
+- Answered: Corrected on 2026-12-05 after try 1 (one-try rule): heap.Fix runs right where count++ happens, inside the same lock hold, so the heap's order is exact after every hit, never stale even for a moment. Without it, n.lines[0] (the line the code treats as the victim, the one handed to the next new key) could point at a line that is no longer actually the lowest, since count++ alone moves nothing. Moved on to the full-notebook branch (victim.count++).
+- Victim-takeover try 1 (2026-12-05): so that the new key crosses the freq limit to be in the notebook.
+- Victim-takeover flaws: (1) Not quite: the line is already in the notebook the instant it takes the victim's slot, whatever its count is - there is no threshold to cross to be included. (2) The real reason is survival, not inclusion: if it started at 1 it would be the new overall minimum (or tied for it), so the very next one-time key to arrive would evict it immediately, before it gets any real hits, even if it was about to turn genuinely hot.
+- Victim-takeover answered: Corrected on 2026-12-05 after try 1 (one-try rule): victim.count+1 keeps the new key off the very bottom of the heap, so a burst of one-time keys does not flush it out before it can prove itself. This is the reasoning already in the 2026-11-24 decision-log row; the code just carries it out.
+- HotSet try 1 (2026-12-11): what it decides, with "so we stress out other shards too to distribute the load" folded in; what goes wrong if total were one shard's count instead of the sum of all 4.
+- HotSet flaws: (1) Part 1 blended HotSet's actual job (classify by count >= share*total) with replication, which is a separate step that happens after a key is marked hot, not something HotSet does. (2) Part 2 described the count/numerator bug from earlier today (a replicated key's count splits and it wrongly falls off), not the total/denominator bug this question asked about: a shard-local total shrinks the threshold itself (to roughly a quarter, for an even split), so a key only has to be locally busy on one shard, not proxy-wide popular, to get called hot, which wrongly marks and replicates keys that are not actually hot.
+- HotSet answered: Corrected on 2026-12-11 after try 1 (one-try rule): HotSet only decides whether a key's count crosses share*total; total must be the sum across all 4 shards so "hot" means hot for the whole proxy, not loud on one shard.
+- sketch.go positions() try (2026-12-11): asked why pos[i] = (h1 + i*h2) & mask gives 4 different slots from one hash, and what breaks if i were dropped. He said he did not know and asked for the explanation directly.
+- sketch.go positions() answered: Not by him, I explained it: h1/h2 are two halves of one hash (double hashing, cheaper than 4 real hash calls); adding i*h2 for i=0..3 gives 4 different-looking slots; Estimate() takes the min across the 4 rows so a collision in one row gets outvoted by the other 3; if i were dropped every row would compute the same slot, all 4 rows become identical, and the min-of-4 collision protection collapses to the protection of 1 row while still paying for 4.
+- Admission check try (2026-12-11): asked which part of `if victim, expired, full := s.cache.Victim(); full && !expired && s.sketch.Estimate(victim) >= s.sketch.Estimate(key) { return }` is the tie rule and which is the expired-victim rule.
+- Admission check flaws: !expired correctly matched to the expired-victim rule. Tie rule was said to be "full and estimate" together; full is not part of either rule, it is the shared gate (is there even a reason to evict someone right now, full cache or not). The tie rule is specifically the >= operator inside Estimate(victim) >= Estimate(key); with a plain > a tie would let the new key in, so using >= is what makes a tie favor the victim.
+- Admission check answered: Corrected on 2026-12-11 after try 1 (one-try rule): !expired = expired-victim rule (false when expired, so the whole check is skipped and the new key gets in). >= inside the Estimate compare = tie rule (tie counts as "not strictly behind", so victim stays). full is neither rule, just the precondition that lets the whole check run.
+- Early-refresh try (2026-12-11): why triggerEarlyRefresh() checks "already inflight" separately from the TTL/5 check, and what breaks if that inflight check were removed.
+- Early-refresh flaws: none, right on try 1.
+- Early-refresh answered: without the inflight check, every GET landing inside the TTL/5 window would independently pass and fire its own goroutine for the same key at the same time, N concurrent backend calls instead of one, the exact stampede early refresh exists to prevent.
+- Unresolved: none, this was the last untraced piece.
+- Stopped at: 2026-12-11: early-refresh path traced. Status set to Resolved, nothing left untraced in notebook.go, sketch.go, insert(), or triggerEarlyRefresh().
+- Known gaps: nothing recorded from any other chat
+
+### Hot key handling: how a shard tells an old copy from a new one
+- Status: Understood (2026-12-10, reached collaboratively in a different chat; worked through in words, not the quiz/try format)
+- Started: 2026-12-10
+- In decision log: not yet, his to log via Codex (two-line Problem/Answer note given to copy in)
+- Question asked: following rows 59 to 61 (SET clears shards one at a time; a copy is read from the home shard and inserted one shard at a time; a map on the home shard lists which shards hold a copy), does a SET have to touch all 4 shards for every key or only the ones the map currently lists, and how does the target shard tell an old copy from a new one when one lands right after a SET fired?
+- My reasoning and proposals: picked only the shards the map lists right now, then said that when the target shard is later updated with the copy, it will be told the SET happened.
+- Flaws raised: if SET only visits listed shards, and the target shard is not listed yet when the SET fires, nothing marks that shard on its own; "it will be told" does not happen by itself under his own premise, since nothing visits it.
+- Answered: reuses the per-request note already built for the stale-insert guard (rows 26 to 32, shard.go's notes map and invalidate()). The tick registers a note on the target shard before it adds that shard to the home shard's map, so no SET can discover the target shard before the note already exists there. It then reads the value from the home shard and updates the map, goes back to the target shard to insert, and checks its own note first, same as a returning GET does: stale means drop, ok means insert. A SET's invalidate() flips every note it finds for the key and also deletes the cached entry directly, so the race is closed whichever side reaches the target shard's lock first. After a SET, the key's map entry is wiped entirely rather than patched; a still-hot key just gets rediscovered on the next tick like a brand new hot key, no special recovery path.
+- Unresolved: none on the design question itself. Not yet implemented: the tick's copy function does not exist in code yet, only the read-only snapshot container (replicas.go, step 1 of 4).
+- Stopped at: 2026-12-10, he said log it, two-line Problem/Answer given for his own decision log. Status set to Understood.
+- Known gaps: nothing recorded from any other chat
+
+### Hot key detection: does a replicated key stay hot
+- Status: Understood (2026-12-10, reached by him on try 1 on the core fix; the merge mechanism and the single shared verdict were added)
+- Started: 2026-12-10
+- In decision log: not yet, his to log via Codex (two-line Problem/Answer given)
+- Question asked: product:42 at 2,000 req/s, all on shard 1, out of 25,000 req/s proxy total (5 percent line is 1,250). It gets replicated to shards 2, 3, 4; GETs for it now land randomly on any of the 4. After a tick, each shard sees about 500 req/s for it. Does it stay hot on any shard's list, and what happens next if it does not?
+- My reasoning and proposals: first said the split traffic kills the hot signal and he did not see a way around it without giving shard 1 more requests, which defeats replication. Considered replicating to only one other shard instead of all three, saw himself that this only shrinks the problem, does not remove it. Then proposed checking the key's traffic across the whole proxy instead of each shard checking only its own.
+- Flaws raised: right on the fix's direction. Missing: the how, each shard only knows its own notebook line for a key, so the true whole-proxy count needs merging all 4 shards' notebooks, not reading one shard's own line; and the hot decision has to become one shared verdict per key, not 4 independent per-shard ones, otherwise shards can disagree on the same key.
+- Answered: the tick merges all 4 shards' notebook counts for a key into one true count, decides hot or not hot once, and shares that one verdict, instead of 4 shards each deciding separately from their own notebook. Cost stays fine, still once a second, now touching 4 shard locks instead of 1.
+- Unresolved: not implemented in code yet; where the single shared hot list lives, and how each shard's isHot() and early refresh check it once hotKeys is no longer a per-shard field.
+- Stopped at: 2026-12-10, he said log it. Two-line Problem/Answer given. Status set to Understood.
+- Known gaps: nothing recorded from any other chat
+
+### Hot key detection: where the shared hot list lives
+- Status: Understood (2026-12-10, reached by him on try 1)
+- Started: 2026-12-10
+- In decision log: not yet, his to log via Codex (two-line Problem/Answer given)
+- Question asked: now that hotness has to be one shared verdict instead of 4 separate ones, where does that shared list live, and how do shards read it fast and update it safely?
+- My reasoning and proposals: the tick replaces the whole map every second.
+- Flaws raised: none, right on try 1.
+- Answered: same shape as the replica table (replicas.go), one atomic pointer, swapped in whole by the tick. Difference: this one holds a set of hot key strings, not a map to shard lists, since isHot only needs yes or no.
+- Unresolved: not implemented in code yet.
+- Stopped at: 2026-12-10, he said log it. Two-line Problem/Answer given. Status set to Understood.
+- Known gaps: nothing recorded from any other chat
+
+### Hot key detection: merging a key's count across its replicated shards
+- Status: Understood (2026-12-11, reached by him on try 1)
+- Started: 2026-12-11
+- In decision log: not yet, his to log via Codex (two-line Problem/Answer given)
+- Question asked: product:42 has a real line on shard 1 with a count of 2,000, replicated a tick ago, so shards 2, 3, 4 have only just started seeing a few GETs for it, some without a tracked line yet. How does the tick get product:42's true total count across all 4 shards, and what does it do for a shard with no tracked line at all?
+- My reasoning and proposals: use the replica map (key to shards holding a copy) to know which shards to visit, go to those shards, read the key's count and sum it; a shard with no line yet just contributes nothing, since there is no frequency there yet.
+- Flaws raised: none, right on try 1 for the question asked.
+- Answered: confirmed right. Added one point: this sum-the-listed-shards method only applies once a key is already in the replica map. A brand new key that is not in the map yet still gets found the old way, each shard checking its own count, since before replication all its traffic lands on one shard anyway.
+- Unresolved: not implemented in code yet.
+- Stopped at: 2026-12-11, he said log it. Two-line Problem/Answer given. Status set to Understood.
+- Known gaps: nothing recorded from any other chat
+
+### Hot key detection: already hot vs newly hot, each tick
+Status: Resolved
+Started: 2026-12-11
+In decision log: not yet, Abhi to log
+Question asked: tick rebuilds hot list, product:42/product:7/product:99 now in it, last cycle only had product:42/product:7, all three still only live on shard 1, how does the tick know only product:99 needs the copy process started
+My reasoning and proposals: tick needs a cheap test per hot key, already hot vs just turned hot
+Flaws raised: none, correct on first try
+Answered: check the replica map (key to shards holding a copy); if the key is already listed there it already has copies, skip; if it's not listed, it's newly hot and needs the copy-flag-map dance started
+Unresolved: none for this question
+Stopped at: resolved
+Known gaps: a key that goes cold and comes back hot before its old copies expire would still show as "already has copies" even though early refresh stopped on it; not a correctness problem since the empty/expired-copy GET path already falls back to the home shard, just noted here for later
+
+### Hot key detection: the order hotKeyTick() actually runs its steps in
+Status: Resolved
+Started: 2026-12-11
+In decision log: not yet, Abhi to log
+Question asked: product:42 is already hot with copies on shards 2 and 3 (in the replica map), product:7 just crossed 5% of the proxy total for the first time this tick. In what order does hotKeyTick() do these four things: merge counts using the current replica map, decide the new hot set, tell already-hot apart from newly-hot, start copies for the newly-hot key; and which one breaks if the order is wrong?
+My reasoning and proposals: order given straight as 1,2,3,4 with no reasoning first try; after being asked for the second half, explained the merge-before-decide dependency in his own words.
+Flaws raised: order (1,2,3,4) was right. On "which one breaks": correctly identified that skipping the merge before deciding the hot set recreates the original per-shard bug, but then drifted into the SET/copy race (map of which shards hold a copy, SET discarding or clearing them), which is the already-resolved SET-side concern, not this tick-ordering question.
+Answered: merge counts (step 1) must happen before deciding the new hot set (step 2); without it, step 2 breaks and recreates today's original bug, judging hotness off split per-shard counts instead of the true merged total. Decide (2) must precede already-hot-vs-newly-hot (3), and (3) must precede starting copies (4), since each step's input is the previous step's output.
+Unresolved: none for this question
+Stopped at: resolved
+Known gaps: the replica map itself is built fresh and swapped in whole each tick (same atomic-pointer pattern as the shared hot set), so step 1 reads the old/live map, and step 4's additions only land in the new map once swapped in at the end; this isolation was not explicitly asked about but is why the four steps don't corrupt each other mid-tick

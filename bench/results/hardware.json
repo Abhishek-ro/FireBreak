@@ -1,0 +1,10 @@
+{
+  "cpu": "AMD64 Family 23 Model 104 Stepping 1, AuthenticAMD",
+  "logical_cores": 12,
+  "ram_gb": 5.8,
+  "os": "Windows-11-10.0.26300-SP0",
+  "go": "go version go1.27.4 windows/amd64",
+  "python": "3.12.9",
+  "recorded_at": "2026-12-11T11:24:06+00:00",
+  "note": "backend, proxy and load generator all ran on this one machine"
+}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"firebreak/internal/cache"
@@ -14,15 +15,23 @@ import (
 
 var ErrBackend = errors.New("backend unavailable")
 
+type HotKeys interface {
+	Contains(key string) bool
+}
+
 type Config struct {
-	Capacity    int
-	TTL         time.Duration
-	Window      time.Duration
-	MarksCap    int
-	Coalesce    bool
-	Attempts    int
-	WaiterBound time.Duration
-	Now         func() time.Time
+	Capacity     int
+	TTL          time.Duration
+	Window       time.Duration
+	MarksCap     int
+	Coalesce     bool
+	Attempts     int
+	WaiterBound  time.Duration
+	TinyLFU      bool
+	HotkeyDetect bool
+	HotkeyLines  int
+	EarlyRefresh bool
+	Now          func() time.Time
 }
 
 type note struct {
@@ -31,26 +40,31 @@ type note struct {
 }
 
 type flight struct {
-	done  chan struct{}
-	value string
-	found bool
-	err   error
+	done    chan struct{}
+	value   string
+	found   bool
+	err     error
+	refresh bool
 }
 
 type Shard struct {
-	cfg   Config
-	pool  *pool.Pool
-	stats *stats.Stats
-	cache *cache.Cache
-	marks *cache.Marks
+	cfg      Config
+	pool     *pool.Pool
+	stats    *stats.Stats
+	cache    *cache.Cache
+	marks    *cache.Marks
+	sketch   *cache.Sketch
+	notebook *cache.Notebook
 
-	mu       sync.Mutex
-	notes    map[string]map[uint64]*note
-	nextID   uint64
-	inflight map[string]*flight
+	mu         sync.Mutex
+	notes      map[string]map[uint64]*note
+	nextID     uint64
+	inflight   map[string]*flight
+	hotSet     HotKeys
+	windowReqs atomic.Int64
 }
 
-func New(cfg Config, p *pool.Pool, st *stats.Stats) (*Shard, error) {
+func New(cfg Config, p *pool.Pool, st *stats.Stats, hk HotKeys) (*Shard, error) {
 	if p == nil || st == nil {
 		return nil, errors.New("shard needs a pool and stats")
 	}
@@ -83,22 +97,33 @@ func New(cfg Config, p *pool.Pool, st *stats.Stats) (*Shard, error) {
 		stats:    st,
 		cache:    c,
 		marks:    m,
+		sketch:   cache.NewSketch(cfg.Capacity),
+		notebook: cache.NewNotebook(cfg.HotkeyLines),
 		notes:    make(map[string]map[uint64]*note),
 		inflight: make(map[string]*flight),
+		hotSet:   hk,
 	}, nil
 }
 
 func (s *Shard) Get(key string) (string, bool, error) {
 	s.mu.Lock()
+	if s.cfg.TinyLFU {
+		s.sketch.Add(key)
+	}
+	if s.cfg.HotkeyDetect {
+		s.notebook.Hit(key)
+		s.windowReqs.Add(1)
+	}
 	if v, ok := s.cache.Get(key); ok {
-		s.mu.Unlock()
 		s.stats.Hits.Add(1)
+		s.triggerEarlyRefresh(key)
+		s.mu.Unlock()
 		return v, true, nil
 	}
 	s.stats.Misses.Add(1)
 	if !s.cfg.Coalesce {
 		s.mu.Unlock()
-		return s.fetch(key)
+		return s.fetch(key, false)
 	}
 	if f, ok := s.inflight[key]; ok {
 		s.mu.Unlock()
@@ -140,7 +165,7 @@ func (s *Shard) lead(key string, f *flight) (string, bool, error) {
 		err   error
 	)
 	for i := 0; i < s.cfg.Attempts; i++ {
-		value, found, err = s.fetch(key)
+		value, found, err = s.fetch(key, f.refresh)
 		if err == nil {
 			break
 		}
@@ -166,7 +191,7 @@ func (s *Shard) wait(f *flight) (string, bool, error) {
 	}
 }
 
-func (s *Shard) fetch(key string) (string, bool, error) {
+func (s *Shard) fetch(key string, refresh bool) (string, bool, error) {
 	c, err := s.pool.Acquire()
 	if err != nil {
 		return "", false, ErrBackend
@@ -193,13 +218,22 @@ func (s *Shard) fetch(key string) (string, bool, error) {
 	s.mu.Lock()
 	s.dropNote(key, id)
 	if !n.stale && !reply.Null {
-		s.insert(key, reply.Str, n.short)
+		s.insert(key, reply.Str, n.short, refresh, false)
 	}
 	s.mu.Unlock()
 	return reply.Str, !reply.Null, nil
 }
 
 func (s *Shard) write(key string, args ...string) (resp.Reply, error) {
+	s.mu.Lock()
+	if s.cfg.TinyLFU {
+		s.sketch.Add(key)
+	}
+	if s.cfg.HotkeyDetect {
+		s.notebook.Hit(key)
+		s.windowReqs.Add(1)
+	}
+	s.mu.Unlock()
 	c, err := s.pool.Acquire()
 	if err != nil {
 		return resp.Reply{}, ErrBackend
@@ -252,10 +286,95 @@ func (s *Shard) dropNote(key string, id uint64) {
 	}
 }
 
-func (s *Shard) insert(key, value string, short bool) {
+func (s *Shard) insert(key, value string, short, refresh, bypassAdmission bool) {
 	ttl := s.cfg.TTL
 	if short || s.marks.Untrusted(key, s.cfg.Now()) {
 		ttl = max(ttl/10, time.Nanosecond)
 	}
+	if !bypassAdmission && s.cfg.TinyLFU && !s.cache.Contains(key) {
+		if victim, expired, full := s.cache.Victim(); full && !expired && s.sketch.Estimate(victim) >= s.sketch.Estimate(key) {
+			return
+		}
+	}
+	if refresh {
+		s.cache.Refresh(key, value, ttl)
+		return
+	}
 	s.cache.Set(key, value, ttl)
+}
+
+func (s *Shard) isHot(key string) bool {
+	if s.hotSet == nil {
+		return false
+	}
+	return s.hotSet.Contains(key)
+}
+
+func (s *Shard) NotebookCount(key string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.notebook.Count(key)
+}
+
+func (s *Shard) NotebookKeys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.notebook.Keys()
+}
+
+func (s *Shard) PeekValue(key string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cache.Get(key)
+}
+
+func (s *Shard) AdoptCopy(key, value string) {
+	s.mu.Lock()
+	id, n := s.addNote(key)
+	s.mu.Unlock()
+
+	s.mu.Lock()
+	s.dropNote(key, id)
+	if !n.stale {
+		s.insert(key, value, n.short, false, true)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Shard) Invalidate(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.invalidate(key)
+}
+
+func (s *Shard) triggerEarlyRefresh(key string) {
+	if !s.cfg.EarlyRefresh || !s.isHot(key) {
+		return
+	}
+	if _, ok := s.inflight[key]; ok {
+		return
+	}
+	exp, ok := s.cache.ExpiresAt(key)
+	if !ok {
+		return
+	}
+	if exp.Sub(s.cfg.Now()) > s.cfg.TTL/5 {
+		return
+	}
+	f := &flight{done: make(chan struct{}), refresh: true}
+	s.inflight[key] = f
+	go func() {
+		_, _, _ = s.lead(key, f)
+	}()
+}
+
+func (s *Shard) WindowRequests() int64 {
+	return s.windowReqs.Load()
+}
+
+func (s *Shard) Halve() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notebook.Halve()
+	s.windowReqs.Store(s.windowReqs.Load() / 2)
 }

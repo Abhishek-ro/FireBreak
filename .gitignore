@@ -1,7 +1,10 @@
 /bin/
 bench/bin/
-bench/results/
+bench/results/raw/
+bench/results/logs/
 bench/__pycache__/
 *.exe
 *.test
 .DS_Store
+/demo/
+/Claude outputs/

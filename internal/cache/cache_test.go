@@ -299,3 +299,67 @@ func TestTwoUsersMissingThenBothSettingLeavesOneNode(t *testing.T) {
 		t.Fatalf("got %q, want the first Set to win", value)
 	}
 }
+
+func TestRefreshOnExistingKeyOverwritesValueAndTTL(t *testing.T) {
+	c, clock := newTestCache(t, 2)
+	c.Set("k", "first", 10*time.Second)
+	clock.Advance(5 * time.Second)
+	c.Refresh("k", "second", 10*time.Second)
+
+	value, hit := c.Get("k")
+	if !hit || value != "second" {
+		t.Fatalf("got (%q, %v), want (\"second\", true)", value, hit)
+	}
+	clock.Advance(6 * time.Second)
+	if _, hit := c.Get("k"); !hit {
+		t.Fatal("entry should still be alive, Refresh should have reset the TTL from its own call time")
+	}
+	assertConsistent(t, c)
+}
+
+func TestRefreshOnMissingKeyInsertsIt(t *testing.T) {
+	c, _ := newTestCache(t, 2)
+	c.Refresh("k", "v", time.Minute)
+
+	if value, hit := c.Get("k"); !hit || value != "v" {
+		t.Fatalf("got (%q, %v), want (\"v\", true)", value, hit)
+	}
+	assertConsistent(t, c)
+}
+
+func TestRefreshMovesKeyToFront(t *testing.T) {
+	c, _ := newTestCache(t, 2)
+	c.Set("a", "1", time.Minute)
+	c.Set("b", "2", time.Minute)
+	c.Refresh("a", "1", time.Minute)
+	c.Set("c", "3", time.Minute)
+
+	if _, hit := c.Get("a"); !hit {
+		t.Fatal("a should still be cached")
+	}
+	if _, hit := c.Get("b"); hit {
+		t.Fatal("b should have been evicted")
+	}
+	assertConsistent(t, c)
+}
+
+func TestExpiresAtReturnsNodeDeadline(t *testing.T) {
+	c, clock := newTestCache(t, 2)
+	c.Set("k", "v", 10*time.Second)
+
+	got, ok := c.ExpiresAt("k")
+	if !ok {
+		t.Fatal("want ok for a cached key")
+	}
+	want := clock.Now().Add(10 * time.Second)
+	if !got.Equal(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestExpiresAtMissingKey(t *testing.T) {
+	c, _ := newTestCache(t, 2)
+	if _, ok := c.ExpiresAt("missing"); ok {
+		t.Fatal("want not ok for a key that was never set")
+	}
+}

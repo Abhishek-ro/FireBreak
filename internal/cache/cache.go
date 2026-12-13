@@ -60,6 +60,53 @@ func (c *Cache) Set(key, value string, ttl time.Duration) {
 	c.order.pushFront(n)
 }
 
+func (c *Cache) Contains(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.items[key]
+	return ok
+}
+
+func (c *Cache) Refresh(key, value string, ttl time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n, ok := c.items[key]; ok {
+		n.value = value
+		n.expiresAt = c.now().Add(ttl)
+		c.order.moveToFront(n)
+		return
+	}
+	if len(c.items) >= c.capacity {
+		c.evictOldest()
+	}
+	n := &node{key: key, value: value, expiresAt: c.now().Add(ttl)}
+	c.items[key] = n
+	c.order.pushFront(n)
+}
+
+func (c *Cache) ExpiresAt(key string) (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.items[key]
+	if !ok {
+		return time.Time{}, false
+	}
+	return n.expiresAt, true
+}
+
+func (c *Cache) Victim() (key string, expired bool, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.items) < c.capacity {
+		return "", false, false
+	}
+	n := c.order.back()
+	if n == nil {
+		return "", false, false
+	}
+	return n.key, !c.now().Before(n.expiresAt), true
+}
+
 func (c *Cache) Delete(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
