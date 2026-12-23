@@ -522,3 +522,41 @@ func TestHotKeyDetectOffKeepsHotKeysEmptyUnderTraffic(t *testing.T) {
 		t.Fatal("hot_keys should stay empty when --hotkey-detect is off")
 	}
 }
+
+func TestFailedWriteClearsReplicaCopies(t *testing.T) {
+	for _, write := range [][]string{{"SET", "hot", "new"}, {"DEL", "hot"}} {
+		t.Run(write[0], func(t *testing.T) {
+			e := start(t, func(c *Config) {
+				c.HotkeyDetect = true
+				c.ReplicateHot = true
+				c.HotkeyShare = 0.3
+				c.HotkeyTick = time.Hour
+				c.HotkeyWindow = 10 * time.Hour
+			})
+			e.b.Put("hot", "old")
+			c := e.dial(t)
+			for i := 0; i < 20; i++ {
+				c.do(t, "GET", "hot")
+			}
+			e.p.hotKeyTick()
+			if n := len(e.p.replicas.Load()["hot"]); n != 4 {
+				t.Fatalf("hot is on %d shards, want 4", n)
+			}
+			e.b.SetHook(func(cmd string, args []string) bool {
+				if cmd != write[0] {
+					return false
+				}
+				e.b.Put(args[1], "new")
+				return true
+			})
+			if r := c.do(t, write...); r.Kind != '-' {
+				t.Fatalf("%s reply kind = %q, want an error", write[0], r.Kind)
+			}
+			for i := 0; i < 40; i++ {
+				if r := c.do(t, "GET", "hot"); r.Str != "new" {
+					t.Fatalf("GET %d after failed %s = %q, want \"new\"", i, write[0], r.Str)
+				}
+			}
+		})
+	}
+}

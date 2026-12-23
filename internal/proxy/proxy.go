@@ -262,11 +262,12 @@ func (p *Proxy) dispatch(w *bufio.Writer, args []string) {
 			wrongArgs(w, "set")
 			return
 		}
-		if err := p.route(args[1]).Set(args[1], args[2]); err != nil {
+		err := p.route(args[1]).Set(args[1], args[2])
+		p.clearReplicas(args[1])
+		if err != nil {
 			resp.WriteError(w, "ERR "+err.Error())
 			return
 		}
-		p.clearReplicas(args[1])
 		resp.WriteSimple(w, "OK")
 	case "DEL":
 		if len(args) != 2 {
@@ -274,11 +275,11 @@ func (p *Proxy) dispatch(w *bufio.Writer, args []string) {
 			return
 		}
 		n, err := p.route(args[1]).Del(args[1])
+		p.clearReplicas(args[1])
 		if err != nil {
 			resp.WriteError(w, "ERR "+err.Error())
 			return
 		}
-		p.clearReplicas(args[1])
 		resp.WriteInt(w, n)
 	default:
 		resp.WriteError(w, "ERR unknown command '"+strings.ToLower(args[0])+"'")
